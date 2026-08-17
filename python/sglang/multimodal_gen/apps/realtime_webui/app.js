@@ -835,6 +835,31 @@ function createH264ModelSession(key) {
         video.hidden = true;
         fallbackCanvas.hidden = false;
       }
+      if (state === "draining" && details.playbackError) {
+        addHistory(
+          `${modelLabel(key)} H.264 tail autoplay rejected · ${details.playbackError}`,
+        );
+      }
+      if (key === "minwm" && state === "closed") {
+        // H264WebSocketSession emits `closed` only after MSE has presented its
+        // buffered tail. Re-enable entry and finish recording at that point,
+        // not when the transport first starts draining.
+        $("connectBtn").disabled = false;
+        setStatus(details.complete ? "Completed" : "Closed");
+        stopWorldExperienceTiming({
+          recordingReason: details.complete ? "generation_complete" : "primary_disconnected",
+        });
+        if (details.complete) {
+          addHistory(
+            `Zing H.264 generation complete · ${Number(details.terminal?.encoded_frames || 0)} frames`,
+          );
+        }
+        if (details.drainTimedOut) {
+          addHistory(
+            `Zing H.264 tail drain timeout · ${Math.round(Number(details.remainingPlaybackMs || 0))}ms remained`,
+          );
+        }
+      }
       if (state === "error") {
         addHistory(`${modelLabel(key)} H.264 error · ${details.message || "unknown"}`);
       }
@@ -1473,6 +1498,7 @@ function setModelConnectionState(key, state) {
     ready: "准备完成",
     connecting: "连接中",
     live: "已连接",
+    draining: "播放收尾",
     unavailable: "不可用",
     error: "连接异常",
     closed: "已断开",

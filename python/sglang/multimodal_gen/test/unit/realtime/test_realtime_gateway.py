@@ -11,8 +11,10 @@ from sglang.multimodal_gen.runtime.realtime.gateway import (
     BoundedAdmissionWaiterGate,
     BrowserPlaybackAckWindow,
     GatewayOutputRegistry,
+    OutputBackpressureError,
     OutputProtocolError,
     build_denoiser_url,
+    init_requests_finite_output,
     worker_message_allowed,
 )
 
@@ -36,6 +38,7 @@ def _frame(
     *,
     generation: str = "g",
     num_frames: int = 1,
+    is_final: bool = False,
 ) -> bytes:
     return encode_message(
         "frame_batch",
@@ -50,6 +53,7 @@ def _frame(
         width=8,
         height=8,
         num_frames=num_frames,
+        is_final_frame_batch=is_final,
     )
 
 
@@ -80,6 +84,8 @@ def test_gateway_playback_ack_window_bounds_chunk_lead_and_sheds_stale_media():
         assert await window.allow_output(_frame(1))
         assert not await window.allow_output(_frame(2))
         assert await window.allow_output(_media_complete(2))
+        assert window.metrics()["gateway_playback_ack_shed_messages"] == 1
+        assert window.metrics()["gateway_playback_ack_rejected_messages"] == 0
 
         await window.observe_browser_message(
             encode_message(
@@ -93,6 +99,92 @@ def test_gateway_playback_ack_window_bounds_chunk_lead_and_sheds_stale_media():
         )
         assert not await window.allow_output(_frame(2))
         assert await window.allow_output(_frame(3))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("init", "expected"),
+    (
+        ({"type": "init", "max_chunks": 1}, True),
+        ({"type": "init", "generation_mode": "i2v", "max_chunks": 2}, True),
+        (
+            {"type": "init", "generation_mode": "t2v", "num_frames": 49},
+            True,
+        ),
+        ({"type": "init", "mode": "t2v", "num_frames": 49}, True),
+        (
+            {"type": "init", "generation_mode": "i2v", "num_frames": 17},
+            False,
+        ),
+        ({"type": "init", "generation_mode": "t2v", "num_frames": 0}, False),
+        ({"type": "event", "max_chunks": 1}, False),
+    ),
+)
+def test_gateway_classifies_only_terminal_init_boundaries_as_finite(init, expected):
+    assert init_requests_finite_output(init) is expected
+
+
+def test_gateway_finite_playback_ack_window_waits_for_ack_without_shedding():
+    async def run():
+        window = BrowserPlaybackAckWindow(
+            max_unacked_chunks=1,
+            wait_timeout_s=0.1,
+        )
+        await window.observe_browser_message(
+            encode_message(
+                "init",
+                generation_mode="t2v",
+                num_frames=17,
+                playback_ack_enabled=True,
+            )
+        )
+        assert window.finite_request
+        assert await window.allow_output(_frame(0))
+
+        pending = asyncio.create_task(window.allow_output(_frame(1)))
+        await asyncio.sleep(0.01)
+        assert not pending.done()
+        await window.observe_browser_message(
+            encode_message(
+                "event",
+                kind="playback_ack",
+                payload={
+                    "last_received_chunk": 0,
+                    "last_rendered_chunk": 0,
+                },
+            )
+        )
+        assert await pending
+        metrics = window.metrics()
+        assert metrics["gateway_playback_ack_shed_messages"] == 0
+        assert metrics["gateway_playback_ack_rejected_messages"] == 0
+
+    asyncio.run(run())
+
+
+def test_gateway_finite_playback_ack_timeout_fails_and_blocks_completion():
+    async def run():
+        window = BrowserPlaybackAckWindow(
+            max_unacked_chunks=1,
+            wait_timeout_s=0.01,
+        )
+        await window.observe_browser_message(
+            encode_message(
+                "init",
+                max_chunks=2,
+                playback_ack_enabled=True,
+            )
+        )
+        assert await window.allow_output(_frame(0))
+        with pytest.raises(OutputBackpressureError, match="ACK window"):
+            await window.allow_output(_frame(1))
+        with pytest.raises(OutputBackpressureError, match="ACK window"):
+            await window.allow_output(_media_complete(1))
+        metrics = window.metrics()
+        assert metrics["gateway_playback_ack_shed_messages"] == 0
+        assert metrics["gateway_playback_ack_rejected_messages"] == 1
+        assert metrics["gateway_playback_ack_failed"] is True
 
     asyncio.run(run())
 
@@ -135,6 +227,7 @@ def test_gateway_output_route_never_waits_for_browser_capacity():
     async def run():
         registry = GatewayOutputRegistry(queue_depth=1, enqueue_timeout_s=0.1)
         route = await registry.register("s", "g", token="secret")
+        route.configure_request_mode(finite_request=False)
 
         await route.put(_frame(0, 0))
         await asyncio.wait_for(route.put(_frame(0, 1)), timeout=0.01)
@@ -142,6 +235,116 @@ def test_gateway_output_route_never_waits_for_browser_capacity():
         assert route.dropped_frames == 1
         assert await route.get() == _frame(0, 1)
         route.task_done()
+
+    asyncio.run(run())
+
+
+def test_gateway_finite_output_route_backpressures_without_shedding():
+    async def run():
+        registry = GatewayOutputRegistry(queue_depth=1, enqueue_timeout_s=0.1)
+        route = await registry.register("s", "g", token="secret")
+        route.configure_request_mode(finite_request=True)
+
+        first = _frame(0, 0)
+        second = _frame(0, 1)
+        await route.put(first)
+        pending = asyncio.create_task(route.put(second))
+        await asyncio.sleep(0.01)
+        assert not pending.done()
+        assert route.dropped_messages == 0
+
+        assert await route.get() == first
+        route.task_done()
+        await pending
+        assert await route.get() == second
+        route.task_done()
+        await route.join()
+        metrics = route.queue_metrics()
+        assert metrics["gateway_dropped_messages"] == 0
+        assert metrics["gateway_rejected_messages"] == 0
+        assert metrics["gateway_output_finite"] is True
+
+    asyncio.run(run())
+
+
+def test_gateway_finite_completion_waits_until_prior_frames_are_forwarded():
+    async def run():
+        registry = GatewayOutputRegistry(
+            queue_depth=2,
+            enqueue_timeout_s=0.1,
+            completion_timeout_s=0.1,
+        )
+        route = await registry.register("s", "g", token="secret")
+        route.configure_request_mode(finite_request=True)
+
+        frame = _frame(0, 0)
+        completion = _media_complete(0)
+        await route.put(frame)
+        completion_put = asyncio.create_task(route.put(completion))
+        await asyncio.sleep(0.01)
+        assert not completion_put.done()
+        assert route.accepted_completions == 0
+
+        assert await route.get() == frame
+        route.mark_output_forwarded(frame)
+        route.task_done()
+        await completion_put
+        assert route.accepted_completions == 1
+        assert await route.get() == completion
+        route.mark_output_forwarded(completion)
+        route.task_done()
+        await route.wait_until_chunk_forwarded(0)
+
+    asyncio.run(run())
+
+
+def test_gateway_finite_completion_is_rejected_after_downstream_send_failure():
+    async def run():
+        registry = GatewayOutputRegistry(
+            queue_depth=2,
+            enqueue_timeout_s=0.1,
+            completion_timeout_s=0.1,
+        )
+        route = await registry.register("s", "g", token="secret")
+        route.configure_request_mode(finite_request=True)
+
+        frame = _frame(0, 0)
+        await route.put(frame)
+        completion_put = asyncio.create_task(route.put(_media_complete(0)))
+        assert await route.get() == frame
+        route.fail_output("finite browser send failed: RuntimeError")
+        route.task_done()
+
+        with pytest.raises(OutputBackpressureError, match="browser send failed"):
+            await completion_put
+        assert route.accepted_completions == 0
+        assert route.rejected_completions == 1
+        assert route.failure_reason is not None
+        await route.close()
+
+    asyncio.run(run())
+
+
+def test_gateway_finite_output_route_timeout_fails_before_completion():
+    async def run():
+        registry = GatewayOutputRegistry(queue_depth=1, enqueue_timeout_s=0.01)
+        route = await registry.register("s", "g", token="secret")
+        route.configure_request_mode(finite_request=True)
+
+        await route.put(_frame(0, 0))
+        with pytest.raises(OutputBackpressureError, match="queue remained full"):
+            await route.put(_frame(0, 1))
+        with pytest.raises(OutputBackpressureError, match="queue remained full"):
+            await route.put(_media_complete(0))
+
+        metrics = route.queue_metrics()
+        assert metrics["gateway_dropped_messages"] == 0
+        assert metrics["gateway_rejected_messages"] == 1
+        assert metrics["gateway_rejected_frames"] == 1
+        assert metrics["gateway_accepted_completions"] == 0
+        assert metrics["gateway_rejected_completions"] == 1
+        assert metrics["gateway_output_failed"] is True
+        await route.close()
 
     asyncio.run(run())
 
@@ -159,14 +362,41 @@ def test_gateway_output_route_uses_media_completion_as_authoritative_marker():
         completion = _media_complete(0)
         await route.put(completion)
         await completion_waiter
+        forwarded_waiter = asyncio.create_task(route.wait_until_chunk_forwarded(0))
+        await asyncio.sleep(0)
+        assert not forwarded_waiter.done()
         assert await route.get() == _frame(0, 0)
+        route.mark_output_forwarded(_frame(0, 0))
         route.task_done()
         assert await route.get() == completion
+        route.mark_output_forwarded(completion)
         route.task_done()
+        await forwarded_waiter
         await route.join()
+
+        metrics = route.queue_metrics()
+        assert metrics["gateway_accepted_completions"] == 1
+        assert metrics["gateway_forwarded_completions"] == 1
+        assert metrics["gateway_forwarded_frames"] == 1
 
         with pytest.raises(OutputProtocolError, match="duplicate completion"):
             await route.put(completion)
+
+    asyncio.run(run())
+
+
+def test_gateway_final_frame_batch_does_not_replace_media_completion():
+    async def run():
+        registry = GatewayOutputRegistry(queue_depth=2)
+        route = await registry.register("s", "g", token="secret")
+        await route.put(_frame(0, 0, is_final=True))
+
+        completion_waiter = asyncio.create_task(route.wait_until_chunk_completed(0))
+        await asyncio.sleep(0)
+        assert not completion_waiter.done()
+        await route.put(_media_complete(0))
+        await completion_waiter
+        await route.close()
 
     asyncio.run(run())
 

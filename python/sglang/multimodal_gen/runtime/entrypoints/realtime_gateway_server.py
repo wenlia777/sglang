@@ -44,6 +44,7 @@ from sglang.multimodal_gen.runtime.realtime.gateway import (
     OutputProtocolError,
     OutputRouteClosed,
     build_denoiser_url,
+    init_requests_finite_output,
     worker_message_allowed,
     worker_message_type,
 )
@@ -291,6 +292,7 @@ def create_app(
     registry = GatewayOutputRegistry(
         queue_depth=output_queue_depth,
         enqueue_timeout_s=output_enqueue_timeout_s,
+        completion_timeout_s=output_drain_timeout_s,
     )
     admission_gate = BoundedAdmissionWaiterGate(max_waiters=max_admission_waiters)
 
@@ -446,6 +448,15 @@ def create_app(
         except (WebSocketDisconnect, OutputRouteClosed):
             pass
         except OutputBackpressureError as exc:
+            if route is not None:
+                _log_gateway_trace(
+                    route.trace_id,
+                    "gateway.output_rejected",
+                    session_id=session_id,
+                    generation_id=generation_id,
+                    reject_reason=str(exc),
+                    **route.queue_metrics(),
+                )
             await websocket.close(code=1013, reason=str(exc))
         except (OutputProtocolError, ProtocolViolation) as exc:
             await websocket.close(code=1008, reason=str(exc))
@@ -543,6 +554,13 @@ def create_app(
                                 isinstance(control, dict)
                                 and control.get("type") == "init"
                             ):
+                                finite_request = init_requests_finite_output(control)
+                                # The route and ACK window must enter reliable
+                                # mode before the init can make the Denoiser/VAE
+                                # produce any media for this request.
+                                route.configure_request_mode(
+                                    finite_request=finite_request
+                                )
                                 max_chunks = int(control.get("max_chunks") or 0)
                                 if max_chunks > 0:
                                     expected_last_chunk = max_chunks - 1
@@ -589,8 +607,35 @@ def create_app(
             ) -> None:
                 send_started = time.perf_counter()
                 send_fields = _browser_send_trace_fields(wire)
-                queue_fields = queue_fields or {}
-                if not await playback_ack_window.allow_output(wire):
+                initial_queue_fields = queue_fields or {}
+
+                def current_queue_fields() -> dict[str, Any]:
+                    route_fields = route.queue_metrics() if route is not None else {}
+                    return {
+                        **initial_queue_fields,
+                        **route_fields,
+                        **playback_ack_window.metrics(),
+                    }
+
+                try:
+                    output_allowed = await playback_ack_window.allow_output(wire)
+                except OutputBackpressureError as exc:
+                    if route is not None:
+                        route.fail_output(str(exc))
+                    _log_gateway_trace(
+                        trace_id,
+                        "gateway.browser_send_rejected",
+                        session_id=session_id,
+                        generation_id=generation_id,
+                        send_source=send_source,
+                        reject_reason=str(exc),
+                        last_received_chunk=playback_ack_window.last_received_chunk,
+                        last_rendered_chunk=playback_ack_window.last_rendered_chunk,
+                        **current_queue_fields(),
+                        **send_fields,
+                    )
+                    raise
+                if not output_allowed:
                     _log_gateway_trace(
                         trace_id,
                         "gateway.browser_send_dropped",
@@ -600,13 +645,21 @@ def create_app(
                         drop_reason="playback_ack_window",
                         last_received_chunk=playback_ack_window.last_received_chunk,
                         last_rendered_chunk=playback_ack_window.last_rendered_chunk,
-                        **queue_fields,
+                        **current_queue_fields(),
                         **send_fields,
                     )
                     return
                 try:
                     await sender.send(wire)
                 except Exception as exc:
+                    if (
+                        send_source == "vae"
+                        and route is not None
+                        and route.finite_request
+                    ):
+                        route.fail_output(
+                            f"finite browser send failed: {type(exc).__name__}"
+                        )
                     browser_send_ms = round(
                         (time.perf_counter() - send_started) * 1000, 3
                     )
@@ -620,10 +673,12 @@ def create_app(
                         send_ms=browser_send_ms,
                         browser_send_ms=browser_send_ms,
                         error_type=type(exc).__name__,
-                        **queue_fields,
+                        **current_queue_fields(),
                         **send_fields,
                     )
                     raise
+                if send_source == "vae" and route is not None:
+                    route.mark_output_forwarded(wire)
                 browser_send_ms = round((time.perf_counter() - send_started) * 1000, 3)
                 _log_gateway_trace(
                     trace_id,
@@ -634,7 +689,7 @@ def create_app(
                     send_ok=True,
                     send_ms=browser_send_ms,
                     browser_send_ms=browser_send_ms,
-                    **queue_fields,
+                    **current_queue_fields(),
                     **send_fields,
                 )
 
@@ -669,7 +724,7 @@ def create_app(
                 try:
                     if expected_last_chunk is not None:
                         await asyncio.wait_for(
-                            route.wait_until_chunk_completed(expected_last_chunk),
+                            route.wait_until_chunk_forwarded(expected_last_chunk),
                             timeout=output_drain_timeout_s,
                         )
                     else:
